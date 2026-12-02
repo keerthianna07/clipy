@@ -369,3 +369,117 @@ describe("long typing sessions", () => {
     expect(pairs.some((d) => kept.has(d))).toBe(true);
   });
 });
+
+describe("frame_at_ms deduplication", () => {
+  const capture = { x: 0, y: 0, width: 1000, height: 800 };
+
+  it("drops a standalone click colliding on the same frame_at_ms as a flare", async () => {
+    const { plan } = await planMoments({
+      schemaVersion: 2,
+      durationMs: 20_000,
+      transcript: [],
+      capture,
+      clickElements: [],
+      interactionSelection: "bounded sample; full stream retained locally",
+      interactions: [
+        { kind: "key_down", time_ms: 5_000, key_code: 59 },
+        { kind: "move", time_ms: 6_000, x: 200, y: 200 },
+        { kind: "key_up", time_ms: 6_120, key_code: 59 },
+        { kind: "down", time_ms: 6_000, x: 500, y: 400, button: 1 },
+        { kind: "up", time_ms: 6_020, x: 500, y: 400, button: 1 },
+        { kind: "down", time_ms: 12_000, x: 700, y: 300, button: 1 },
+        { kind: "up", time_ms: 12_020, x: 700, y: 300, button: 1 },
+      ],
+    });
+
+    const moments = v2(plan);
+    const at6000 = moments.filter((m) => m.frame_at_ms === 6_000);
+    expect(at6000).toHaveLength(1);
+    expect(at6000[0]).toMatchObject({ source: "flare", timestamp_ms: 5_120, frame_at_ms: 6_000 });
+    expect(moments.map((m) => m.frame_at_ms)).toEqual([6_000, 12_000]);
+  });
+
+  it("keeps the higher-priority source (fused over hover) regardless of timestamp order", async () => {
+    const { baseUrl } = await fakeProvider({
+      moments: [
+        { timestamp_ms: 10_000, reason: "Notice this panel" },
+        { timestamp_ms: 10_300, reason: "Click save" },
+      ],
+    });
+
+    const { plan } = await planMoments(
+      {
+        schemaVersion: 2,
+        durationMs: 20_000,
+        transcript: [{ startMs: 9_000, endMs: 11_000, text: "Notice this panel and click save" }],
+        capture,
+        clickElements: [],
+        interactionSelection: "bounded sample; full stream retained locally",
+        interactions: [
+          { kind: "move", time_ms: 9_400, x: 300, y: 300 },
+          { kind: "move", time_ms: 10_500, x: 302, y: 301 },
+          { kind: "down", time_ms: 10_500, x: 500, y: 400, button: 1 },
+          { kind: "up", time_ms: 10_520, x: 500, y: 400, button: 1 },
+        ],
+      },
+      { provider: { baseUrl, model: "test/model" } },
+    );
+
+    const moments = v2(plan);
+    const at10500 = moments.filter((m) => m.frame_at_ms === 10_500);
+    expect(at10500).toHaveLength(1);
+    expect(at10500[0]).toMatchObject({ source: "fused", timestamp_ms: 10_300, frame_at_ms: 10_500 });
+  });
+
+  it("keeps the earlier moment on equal-priority frame_at_ms collisions", async () => {
+    const { baseUrl } = await fakeProvider({
+      moments: [
+        { timestamp_ms: 8_000, reason: "First reference" },
+        { timestamp_ms: 9_000, reason: "Second reference" },
+      ],
+    });
+
+    const { plan } = await planMoments(
+      {
+        schemaVersion: 2,
+        durationMs: 20_000,
+        transcript: [{ startMs: 7_500, endMs: 11_000, text: "Look here and also look here" }],
+        capture,
+        clickElements: [],
+        interactionSelection: "bounded sample; full stream retained locally",
+        interactions: [
+          { kind: "move", time_ms: 9_400, x: 300, y: 300 },
+          { kind: "move", time_ms: 10_500, x: 302, y: 301 },
+        ],
+      },
+      { provider: { baseUrl, model: "test/model" } },
+    );
+
+    const moments = v2(plan);
+    const at10500 = moments.filter((m) => m.frame_at_ms === 10_500);
+    expect(at10500).toHaveLength(1);
+    expect(at10500[0]).toMatchObject({ source: "hover", timestamp_ms: 8_000, reason: "First reference" });
+  });
+
+  it("leaves non-colliding v2 moments and v1 plans deduplicated and intact", async () => {
+    const { plan: v1Plan } = await planMoments({
+      durationMs: 20_000,
+      transcript: [],
+      capture,
+      clickElements: [],
+      interactionSelection: "bounded sample; full stream retained locally",
+      interactions: [
+        { kind: "key_down", time_ms: 5_000, key_code: 59 },
+        { kind: "move", time_ms: 6_000, x: 200, y: 200 },
+        { kind: "key_up", time_ms: 6_120, key_code: 59 },
+        { kind: "down", time_ms: 6_000, x: 500, y: 400, button: 1 },
+        { kind: "up", time_ms: 6_020, x: 500, y: 400, button: 1 },
+        { kind: "down", time_ms: 12_000, x: 700, y: 300, button: 1 },
+        { kind: "up", time_ms: 12_020, x: 700, y: 300, button: 1 },
+      ],
+    });
+
+    expect("schemaVersion" in v1Plan).toBe(false);
+    expect(v1Plan.moments.map((m) => m.timestamp_ms)).toEqual([6_000, 12_000]);
+  });
+});

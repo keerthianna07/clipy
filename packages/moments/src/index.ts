@@ -13,8 +13,10 @@ import {
   describePlannerError,
   localMomentInput,
   planLocalMoments,
+  type LocalMoment,
   type LocalMomentInput,
   type LocalMomentPlan,
+  type LocalMomentSource,
 } from "./generated/localMomentPlan.js";
 
 export {
@@ -162,6 +164,46 @@ export function boundInteractions<T>(events: readonly T[], limit = MAX_PLANNER_I
   return events.filter((_e, i) => keep.has(i));
 }
 
+/** Priority when two moments resolve to the same screenshot frame (lower is kept). */
+const FRAME_SOURCE_PRIORITY: Record<LocalMomentSource, number> = {
+  fused: 0,
+  spoken: 1,
+  flare: 2,
+  draw: 3,
+  click: 4,
+  hover: 5,
+};
+
+/**
+ * Drop duplicate moments that target the exact same screenshot timestamp:
+ * `frame_at_ms` on v2 plans (keeping the highest-priority source and earlier
+ * moment on ties) and `timestamp_ms` (which is `frame_at_ms`) on v1 plans.
+ */
+function dedupePlanFrames(plan: LocalMomentPlan): LocalMomentPlan {
+  if (plan.moments.length <= 1) return plan;
+  if (!("schemaVersion" in plan) || plan.schemaVersion !== 2) {
+    const seen = new Set<number>();
+    const moments = plan.moments.filter((m) => {
+      if (seen.has(m.timestamp_ms)) return false;
+      seen.add(m.timestamp_ms);
+      return true;
+    });
+    return moments.length === plan.moments.length ? plan : { ...plan, moments };
+  }
+  const bestByFrame = new Map<number, { index: number; moment: LocalMoment }>();
+  plan.moments.forEach((moment, index) => {
+    const existing = bestByFrame.get(moment.frame_at_ms);
+    if (!existing || FRAME_SOURCE_PRIORITY[moment.source] < FRAME_SOURCE_PRIORITY[existing.moment.source]) {
+      bestByFrame.set(moment.frame_at_ms, { index, moment });
+    }
+  });
+  if (bestByFrame.size === plan.moments.length) return plan;
+  const moments = [...bestByFrame.values()]
+    .sort((a, b) => a.index - b.index)
+    .map((entry) => entry.moment);
+  return { ...plan, moments };
+}
+
 export async function planMoments(input: LocalMomentInput, options: PlanOptions = {}): Promise<PlanResult> {
   const raw = input as { interactions?: unknown };
   const bounded =
@@ -176,10 +218,10 @@ export async function planMoments(input: LocalMomentInput, options: PlanOptions 
     const { result: plan, modelAnswers } = await runWithModelProvider(provider, () => planLocalMoments(parsed, signal));
     // "rules+model" only when a model's answer went into the plan: with an
     // empty transcript the model is never asked, whatever is configured.
-    return { plan, planner: modelAnswers > 0 ? "rules+model" : "rules" };
+    return { plan: dedupePlanFrames(plan), planner: modelAnswers > 0 ? "rules+model" : "rules" };
   } catch (error) {
     if (!provider || options.onModelFailure !== "rules" || signal.aborted) throw error;
     const { result: plan } = await runWithModelProvider(null, () => planLocalMoments(parsed, signal));
-    return { plan, planner: "rules", modelFallback: String(describePlannerError(error).kind ?? "error") };
+    return { plan: dedupePlanFrames(plan), planner: "rules", modelFallback: String(describePlannerError(error).kind ?? "error") };
   }
 }
